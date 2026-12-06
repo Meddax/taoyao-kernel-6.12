@@ -6,8 +6,8 @@ DTC_INCLUDE += $(srctree)/techpack/audio/include
 # The camera nodes use the camera driver's own binding numbers
 DTC_INCLUDE += $(srctree)/techpack/camera
 
-# Applied at build time, so a target missing from the base fails here and not in ABL
-# Xiaomi taoyao (Mi 12 Lite, PM7250B)
-yupik-taoyao-sm7325-overlay-dtbs := yupik-taoyao.dtb taoyao-sm7325-overlay.dtbo
+# Xiaomi taoyao (Mi 12 Lite, PM7250B): build base DTB with __symbols__ (-@)
+# and separated DTBO without emitting a duplicate pre-overlaid .dtb into dtb.img
+DTC_FLAGS_yupik-taoyao := -@
 
-dtb-$(CONFIG_ARCH_YUPIK) += yupik-taoyao-sm7325-overlay.dtb yupik-taoyao.dtb taoyao-sm7325-overlay.dtbo
+dtb-$(CONFIG_ARCH_YUPIK) += yupik-taoyao.dtb taoyao-sm7325-overlay.dtbo

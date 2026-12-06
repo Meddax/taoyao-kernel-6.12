@@ -5,15 +5,17 @@ on:
   push:
     branches:
       - linux-6.12
+    tags:
+      - 'v[0-9]*'
   pull_request:
     branches:
       - linux-6.12
   workflow_dispatch:
     inputs:
       release_version:
-        description: 'Release version X.Y[.Z] (e.g. 0.32 -> taoyao-6.12-v0.32.zip)'
+        description: 'Release version X.Y[.Z] (e.g. 0.33 -> taoyao-6.12-v0.33.zip)'
         required: true
-        default: '0.32'
+        default: '0.33'
         type: string
       ksu_variant:
         description: 'Build target'
@@ -42,7 +44,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-612-${{ github.ref }}-${{ inputs.release_version || '0.32' }}-${{ inputs.ksu_variant || 'both' }}
+  group: build-612-${{ github.ref }}-${{ inputs.release_version || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '0.33' }}-${{ inputs.ksu_variant || 'both' }}
   cancel-in-progress: true
 
 env:
@@ -57,7 +59,7 @@ env:
 
 jobs:
   build:
-    name: taoyao v${{ inputs.release_version || '0.32' }} (${{ matrix.ksu_variant }})
+    name: taoyao ${{ (inputs.release_version && format('v{0}', inputs.release_version)) || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || 'v0.33' }} (${{ matrix.ksu_variant }})
     runs-on: ${{ (github.event_name == 'workflow_dispatch' && github.actor == 'Meddax' && inputs.runner == 'self-hosted') && 'self-hosted' || 'ubuntu-24.04' }}
     timeout-minutes: 180
     strategy:
@@ -155,7 +157,13 @@ jobs:
             echo "Invalid ksu_ref (must not start with '-' or contain unsafe chars): $KSU_REF" >&2
             exit 1
           fi
-          REL_VER="${IN_REL_VER:-0.32}"
+          if [ -n "${IN_REL_VER:-}" ]; then
+            REL_VER="$IN_REL_VER"
+          elif [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "${GITHUB_REF_NAME#v}" != "${GITHUB_REF_NAME}" ]; then
+            REL_VER="${GITHUB_REF_NAME#v}"
+          else
+            REL_VER="0.33"
+          fi
           if ! printf '%s' "$REL_VER" | grep -Eq '^[0-9]{1,6}\.[0-9]{1,6}(\.[0-9]{1,6})?$'; then
             echo "Invalid release_version (expected X.Y or X.Y.Z): $REL_VER" >&2
             exit 1
@@ -730,3 +738,96 @@ jobs:
             "$RUNNER_TEMP/stage-${KSU_VARIANT:-}" "$RUNNER_TEMP/debug-${KSU_VARIANT:-}" || true
           git checkout -- . 2>/dev/null || true
           git clean -ffdx 2>/dev/null || true
+
+  release:
+    name: Publish GitHub Release (${{ github.ref_name }})
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout tag metadata
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 1
+
+      - name: Download flashable archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: kernel-taoyao-6.12-*
+          merge-multiple: true
+          path: dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          REL_VER="${TAG_NAME#v}"
+          if ! printf '%s' "$REL_VER" | grep -Eq '^[0-9]{1,6}\.[0-9]{1,6}(\.[0-9]{1,6})?$'; then
+            echo "Invalid release tag: $TAG_NAME" >&2
+            exit 1
+          fi
+
+          KVER=$(awk -F' = ' '
+            /^VERSION =/ { v = $2 }
+            /^PATCHLEVEL =/ { p = $2 }
+            /^SUBLEVEL =/ { s = $2 }
+            END { printf "%s.%s.%s\n", v, p, s }
+          ' Makefile)
+          KSU_SHORT="${DEFAULT_KSU_SHA:0:8}"
+
+          cd dist
+          ZIP_NOKSU="taoyao-6.12-v${REL_VER}-noksu.zip"
+          ZIP_STD="taoyao-6.12-v${REL_VER}.zip"
+          for f in "$ZIP_NOKSU" "${ZIP_NOKSU}.sha256" "$ZIP_STD" "${ZIP_STD}.sha256"; do
+            if [ ! -s "$f" ]; then
+              echo "Missing expected release asset: $f" >&2
+              exit 1
+            fi
+          done
+          sha256sum -c "${ZIP_NOKSU}.sha256" "${ZIP_STD}.sha256"
+          cd "$GITHUB_WORKSPACE"
+
+          TAG_BODY=""
+          git fetch -qf origin "refs/tags/${TAG_NAME}:refs/tags/${TAG_NAME}" 2>/dev/null || true
+          if [ "$(git cat-file -t "refs/tags/${TAG_NAME}" 2>/dev/null || true)" = "tag" ]; then
+            TAG_BODY=$(git for-each-ref "refs/tags/${TAG_NAME}" --format='%(contents:body)' | sed '/^Signed-off-by:/d')
+          fi
+
+          NOTES_FILE=$(mktemp)
+          {
+            printf 'Linux `%s` (`android16-6.12` GKI LTS) release for **Xiaomi 12 Lite (`taoyao` / SM7325)** targeting unmodified `LA.UM.9.14` vendor userspace.\n\n' "$KVER"
+            printf '### Package Variants\n'
+            printf -- '- **`%s`** — Clean GKI build without KernelSU. Recommended for unrooted setups or installations using **Magisk** / **APatch** (existing Magisk `boot` ramdisk patches are preserved automatically).\n' "$ZIP_NOKSU"
+            printf -- '- **`%s`** — Built with integrated **SukiSU-Nova** (`%s`). Do not combine simultaneously with Magisk in `boot`.\n\n' "$ZIP_STD" "$KSU_SHORT"
+            if [ -n "$TAG_BODY" ]; then
+              printf '%s\n\n' "$TAG_BODY"
+            fi
+            printf '### SHA-256 Checksums\n```text\n'
+            cat "dist/${ZIP_NOKSU}.sha256" "dist/${ZIP_STD}.sha256"
+            printf '```\n\n'
+            printf '### Support Development\n'
+            printf 'Engineered by **MeruDevTools** (lead: `Meru_ii`) — [Support on Boosty](https://boosty.to/meru_ii)\n'
+          } > "$NOTES_FILE"
+
+          TITLE="Linux ${KVER} LTS — ${TAG_NAME}"
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" \
+              "dist/${ZIP_NOKSU}" "dist/${ZIP_NOKSU}.sha256" \
+              "dist/${ZIP_STD}" "dist/${ZIP_STD}.sha256" --clobber
+            gh release edit "$TAG_NAME" \
+              --target "$GITHUB_SHA" \
+              --title "$TITLE" \
+              --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG_NAME" \
+              "dist/${ZIP_NOKSU}" "dist/${ZIP_NOKSU}.sha256" \
+              "dist/${ZIP_STD}" "dist/${ZIP_STD}.sha256" \
+              --verify-tag \
+              --target "$GITHUB_SHA" \
+              --title "$TITLE" \
+              --notes-file "$NOTES_FILE"
+          fi

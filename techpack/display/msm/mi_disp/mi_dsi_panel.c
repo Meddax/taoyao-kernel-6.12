@@ -297,23 +297,32 @@ static void mi_dsi_panel_dimming_work_handler(struct kthread_work *work)
 }
 
 /*
- * Physical size of the L9 panels: the stock dtbo, and so their panel dtsi,
- * give 683 x 1517, the size in 0.1 mm that the stock kernel passes on as is
- * and Xiaomi's display stack expects. The Lineage msm-5.4 kernel the AOSP
- * device tree runs with reports millimetres (68 x 152) unless
- * xiaomi.displayfeature is set. Follow the same switch as the doze handling,
- * so that the AOSP display stack does not get a DPI of about 40.
+ * Physical size of the L9 panels: stock DTBOs encode 683 x 1517 in 0.1 mm
+ * units because Xiaomi's proprietary display stack (xiaomi.displayfeature)
+ * divides DRM width_mm/height_mm by 10 in userspace, whereas AOSP HWC uses
+ * whole millimetres (68 x 152 mm -> ~402 DPI) directly. Normalise whichever
+ * unit the active DT provides to match the active userspace stack.
  */
 static void mi_dsi_panel_fixup_phy_size(struct dsi_panel *panel)
 {
 	struct dsi_panel_phy_props *props = &panel->phy_props;
 
-	if (!mi_dsi_panel_is_l9(panel->mi_cfg) ||
-	    mi_dsi_panel_displayfeature_enabled())
+	if (!mi_dsi_panel_is_l9(panel->mi_cfg))
 		return;
 
-	props->panel_width_mm = DIV_ROUND_CLOSEST(props->panel_width_mm, 10);
-	props->panel_height_mm = DIV_ROUND_CLOSEST(props->panel_height_mm, 10);
+	if (mi_dsi_panel_displayfeature_enabled()) {
+		if (props->panel_width_mm && props->panel_width_mm <= 200 &&
+		    props->panel_height_mm && props->panel_height_mm <= 200) {
+			props->panel_width_mm *= 10;
+			props->panel_height_mm *= 10;
+		}
+		return;
+	}
+
+	if (props->panel_width_mm > 200 && props->panel_height_mm > 200) {
+		props->panel_width_mm = DIV_ROUND_CLOSEST(props->panel_width_mm, 10);
+		props->panel_height_mm = DIV_ROUND_CLOSEST(props->panel_height_mm, 10);
+	}
 	DISP_INFO("%s physical size %ux%u mm\n", panel->name,
 			props->panel_width_mm, props->panel_height_mm);
 }
